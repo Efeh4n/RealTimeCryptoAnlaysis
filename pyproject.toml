@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "live-crypto-online-learner"
+version = "0.1.0"
+description = "Live Binance streaming + Online ML (River) + Drift + Streamlit dashboard"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "binance-connector>=3.0.0",
+  "websockets>=11.0.3",
+  "river>=0.21.0",
+  "pandas>=2.2.0",
+  "numpy>=1.26.0",
+  "pydantic>=2.4.0",
+  "orjson>=3.9.5",
+  "rich>=13.7.0",
+  "streamlit>=1.33.0",
+  "plotly>=5.20.0",
+  "pyyaml>=6.0.1"
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

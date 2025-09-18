@@ -1,0 +1,12 @@
+version: "3.8"
+services:
+  app:
+    build: ..
+    environment:
+      SYMBOL: "BTCUSDT"
+      INTERVAL: "1s"
+      HORIZON: "1"          # 1 bar ileri
+      LOOKBACK: "60"        # 60 bar özellik penceresi
+    ports:
+      - "8501:8501"
+    restart: unless-stopped

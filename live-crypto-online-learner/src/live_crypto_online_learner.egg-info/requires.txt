@@ -1,0 +1,11 @@
+binance-connector>=3.0.0
+websockets>=11.0.3
+river>=0.21.0
+pandas>=2.2.0
+numpy>=1.26.0
+pydantic>=2.4.0
+orjson>=3.9.5
+rich>=13.7.0
+streamlit>=1.33.0
+plotly>=5.20.0
+pyyaml>=6.0.1
