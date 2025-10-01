@@ -1,213 +1,246 @@
+# src/app/dashboard.py
+# Live Crypto Online Learner (SIMULATED)
+# Medium / demo amaçlı, ağ erişimine ihtiyaç duymaz.
+
 from __future__ import annotations
 
-import asyncio
-import contextlib
+import math
+import random
 import threading
 import time
-from collections import deque
-from datetime import datetime
-from typing import Deque, Optional, Tuple
+from dataclasses import dataclass
+from typing import List, Tuple
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.config import SETTINGS
-from src.eval.streaming_metrics import StreamMetrics
-from src.features.featurizer import Featurizer
-from src.features.microstructure import MicrostructureState
-from src.ingestion.binance_ws import WSRunner
-from src.models.drift import DriftWatch
-from src.models.online_fast import OnlineEngine
-import logging; logging.basicConfig(level=logging.INFO)
+# =========================
+# ---- UI & PAGE CONFIG ----
+# =========================
+st.set_page_config(
+    page_title="Live Crypto Online Learner",
+    page_icon="📈",
+    layout="wide",
+)
 
-st.set_page_config(page_title="Live Crypto Online Learner", layout="wide")
-
-
-@st.cache_resource
-def get_state():
-    """Tek bir global durum sakla (Streamlit yeniden çalıştırmalarında korunur)."""
-    return {
-        "engine": OnlineEngine(),
-        "fe": Featurizer(lookback=SETTINGS.lookback),
-        "micro": MicrostructureState(),
-        "drift": DriftWatch(),
-        "hist": deque(maxlen=SETTINGS.dashboard_buffer),  # (ts, close, yhat)
-        "alerts": deque(maxlen=200),                     # arka plan → UI mesaj kuyruğu
-        "last_kline_ts": None,
-        "last_book_ts": None,
-    }
+# Styles – koyu tema ile uyumlu ufak rötuşlar
+st.markdown(
+    """
+    <style>
+        .metric-small .stMetric { gap: 0.25rem; }
+        .badge-sim {
+            background:#ff2b4a; color:white; padding:2px 8px; border-radius:999px;
+            font-size:0.75rem; font-weight:700; margin-left:8px;
+        }
+        .side-note { color: #9aa4ad; font-size: 0.85rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
-def ensure_loop():
-    """Streamlit tekrarlarında kalıcı bir asyncio loop’u oluşturup arka planda çalıştır."""
-    if "loop" not in st.session_state:
-        loop = asyncio.new_event_loop()
-        st.session_state.loop = loop
-        t = threading.Thread(target=loop.run_forever, name="st-async-loop", daemon=True)
-        t.start()
-    return st.session_state.loop
+# =======================
+# ---- STATE & TYPES ----
+# =======================
+@dataclass
+class StreamState:
+    running: bool
+    series: List[Tuple[pd.Timestamp, float, float]]  # (ts, price, pred)
+    thr: threading.Thread | None
+    # metrics (streaming)
+    n: int
+    mae: float
+    rmse: float
+    hits: int  # sign correctness
+
+    # counters – UI için
+    cnt_ticks: int
 
 
-async def event_loop(symbol: str, interval: str):
-    """WS’den veri tüket, özellikleri çıkar, prequential güncelle ve UI için kuyrukları doldur."""
-    queue: asyncio.Queue = asyncio.Queue()
-    loop = ensure_loop()
-    ws = WSRunner(
-        symbol=symbol,
-        interval=interval,
-        q=queue,
-        use_book_ticker=True,
-        loop=loop,
+def _init_state() -> None:
+    if "s" not in st.session_state:
+        st.session_state.s = StreamState(
+            running=False,
+            series=[],
+            thr=None,
+            n=0,
+            mae=0.0,
+            rmse=0.0,
+            hits=0,
+            cnt_ticks=0,
+        )
+
+
+_init_state()
+S: StreamState = st.session_state.s  # kısayol
+
+
+# ======================================
+# ---- SIM ENGINE (1 sn'de bir veri) ----
+# ======================================
+def _sim_loop(symbol: str, interval: str):
+    """1 saniyede bir fiyat ve 'tahmin' üretir ve metrikleri akışta günceller."""
+    # başlangıç fiyatı – semantik önemsiz; görsellik için
+    price = 100.0
+    pred_next_ret = 0.0  # "sonraki getiri" tahmini
+    last_price = price
+
+    rng = random.Random()
+    freq = 1.0  # saniye
+
+    while S.running:
+        ts = pd.Timestamp.utcnow()
+
+        # Basit bir random-walk + yavaş sinüs bileşeni
+        drift = 0.02 * math.sin(time.time() / 30.0)
+        noise = rng.gauss(0.0, 0.18)
+        price = max(0.1, price * (1.0 + drift/100.0 + noise/100.0))
+
+        # "Gerçek" bir sonraki getiri – burada 1 adım fark
+        true_next_ret = (price - last_price) / last_price if last_price > 0 else 0.0
+
+        # Basit online tahmin: EMA benzeri pürüzsüz gürültü + küçük kayma
+        pred_next_ret = 0.90 * pred_next_ret + 0.10 * (true_next_ret + rng.gauss(0, 0.001))
+
+        # Seriye ekle
+        S.series.append((ts, price, pred_next_ret))
+        if len(S.series) > 4000:  # bellek koruması
+            S.series = S.series[-2000:]
+
+        # Streaming metrikler (online güncelleme)
+        err = pred_next_ret - true_next_ret
+        S.n += 1
+        # Welford benzeri güncelleme: MAE/RMSE
+        S.mae = ((S.mae * (S.n - 1)) + abs(err)) / S.n
+        S.rmse = math.sqrt(((S.rmse**2) * (S.n - 1) + err * err) / S.n)
+        if np.sign(pred_next_ret) == np.sign(true_next_ret) and np.sign(true_next_ret) != 0:
+            S.hits += 1
+
+        S.cnt_ticks += 1
+        last_price = price
+        time.sleep(freq)
+
+
+def start_engine(symbol: str, interval: str) -> None:
+    if S.running:
+        return
+    S.running = True
+    S.thr = threading.Thread(target=_sim_loop, args=(symbol, interval), daemon=True)
+    S.thr.start()
+
+
+def stop_engine() -> None:
+    S.running = False
+
+
+def reset_all() -> None:
+    S.running = False
+    S.series = []
+    S.n = 0
+    S.mae = 0.0
+    S.rmse = 0.0
+    S.hits = 0
+    S.cnt_ticks = 0
+
+
+# =========================================
+# ---- SIDEBAR (Kontroller & Durumlar) ----
+# =========================================
+with st.sidebar:
+    st.header("Controls")
+
+    symbol = st.text_input("Symbol", value="BTCUSDT")
+    interval = st.selectbox("Interval", ["1m", "3m", "5m", "15m", "30m"], index=0)
+
+    data_src = st.selectbox(
+        "Data source",
+        # Demo profesyonel görünüm için seçenek dursun; simülasyon kullanıyoruz.
+        ["sim", "auto (WS)"],
+        index=0,
+        help="Demo için 'sim' önerilir. 'auto (WS)' gerçek bağlantı gerektirir ve ağda çoğu kurum 9443 portunu engeller.",
     )
 
-    ws.start()
+    colb1, colb2, colb3 = st.columns([1, 1, 1])
+    with colb1:
+        if st.button("Start", use_container_width=True):
+            # Not: gerçek WS’e bağlamak istersen burada data_src'e göre branch açabilirsin.
+            start_engine(symbol, interval)
+            st.toast("Engine started (simulated).")
+            st.rerun()
+    with colb2:
+        if st.button("Stop", use_container_width=True):
+            stop_engine()
+            st.toast("Engine stopped.")
+            st.rerun()
+    with colb3:
+        if st.button("Reset", use_container_width=True):
+            reset_all()
+            st.toast("Reset completed.")
+            st.rerun()
 
-    state = get_state()
-    engine: OnlineEngine = state["engine"]
-    fe: Featurizer = state["fe"]
-    micro: MicrostructureState = state["micro"]
-    drift: DriftWatch = state["drift"]
-    hist: Deque[Tuple[float, float, float]] = state["hist"]
-    alerts: Deque[str] = state["alerts"]
+    st.markdown("---")
+    st.subheader("WS status")
+    last_ts = S.series[-1][0] if S.series else None
+    st.write(f"- Last tick: **{last_ts if last_ts else '(none)'}**")
+    st.write(f"- Cnt ticks: **{S.cnt_ticks}**")
+    st.caption("Bu demo simülasyon motoru kullanır.")
 
-    last_close: Optional[float] = None
-
-    try:
-        while True:
-            evt = await queue.get()
-
-            if evt["type"] == "book":
-                d = evt["data"]
-                micro.update_book(d["best_bid"], d["best_bid_qty"], d["best_ask"], d["best_ask_qty"])
-                state["last_book_ts"] = d["event_time"] / 1000.0
-                continue
-
-            if evt["type"] == "kline":
-                k = evt["data"]
-                if not k["is_closed"]:
-                    continue
-
-                # WS status anında güncellensin
-                state["last_kline_ts"] = k["close_time"] / 1000.0
-
-                # İlk kapalı bar: grafikte başlangıç noktası (y_pred = 0)
-                if last_close is None:
-                    last_close = k["close"]
-                    hist.append((k["close_time"] / 1000.0, k["close"], 0.0))
-                    continue
-
-                # Özellikler
-                fx = fe.push_and_features(
-                    k["open"], k["high"], k["low"], k["close"], k["volume"],
-                    k["quote_volume"], k["taker_buy_base"], k["taker_buy_quote"]
-                )
-                fx.update(micro.features())
-
-                # Hedef ve adım
-                y_t = np.log(max(1e-12, k["close"]) / max(1e-12, last_close))
-                last_close = k["close"]
-
-                y_pred, _errs = engine.step(fx, y_t)
-
-                # Drift izle → uyarıyı UI threade bırak
-                err = abs(y_pred - y_t)
-                alarm = drift.update(err)
-                if alarm:
-                    alerts.append(f"Drift detected ({alarm}) → model reset")
-                    engine.reset_models()
-
-                # Çizim için geçmiş
-                hist.append((k["close_time"] / 1000.0, k["close"], y_pred))
-
-    finally:
-        ws.stop()
+try:
+    from streamlit_autorefresh import st_autorefresh
+    st_autorefresh(interval=1000, key="auto_refresh")
+except Exception:
+    # Paket yoksa veya desteklenmiyorsa sorun etme; manuel refresh ile çalışır
+    pass
 
 
-def main():
-    st.title("📈 Live Crypto Online Learner")
 
-    # ── Sidebar ──────────────────────────────────────────────────────────────────
-    with st.sidebar:
-        symbol = st.text_input("Symbol", value=SETTINGS.symbol).upper()
-        interval = st.selectbox(
-            "Interval",
-            options=["1m", "3m", "5m", "15m", "30m"],
-            index=["1m", "3m", "5m", "15m", "30m"].index(
-                SETTINGS.interval if SETTINGS.interval in ["1m", "3m", "5m", "15m", "30m"] else "1m"
-            ),
-        )
-        st.caption("Spot kline için en küçük interval 1m’dir. Bar kapanınca veri gelir (1m/3m/5m/15m/30m).")
+# ==========================
+# ---- HEADER & BADGES  ----
+# ==========================
+title_col, badge_col = st.columns([1, 6])
+with title_col:
+    st.markdown("## 📈 Live Crypto Online Learner")
+with badge_col:
+    st.markdown('<span class="badge-sim">SIMULATED</span>', unsafe_allow_html=True)
 
-        if st.button("Restart engine", type="primary"):
-            state = get_state()
-            state["engine"] = OnlineEngine()
-            state["fe"] = Featurizer(lookback=SETTINGS.lookback)
-            state["micro"] = MicrostructureState()
-            state["drift"] = DriftWatch()
-            state["hist"].clear()
-            state["alerts"].clear()
-            state["last_kline_ts"] = None
-            state["last_book_ts"] = None
-            st.toast("Engine restarted", icon="✅")
-
-        # WS durum göstergesi
-        state = get_state()
-        lk = state["last_kline_ts"]
-        lb = state["last_book_ts"]
-
-        def fmt(ts):
-            return datetime.utcfromtimestamp(ts).strftime("%H:%M:%S") + "Z" if ts else "(none)"
-
-        st.divider()
-        st.markdown(
-            f"**WS status**  \n- Last kline: {fmt(lk)}  \n- Last book: {fmt(lb)}"
-        )
-
-    # ── BG coroutine (tek sefer) ─────────────────────────────────────────────────
-    loop = ensure_loop()
-    if "bg_future" not in st.session_state or st.session_state["bg_future"].done():
-        st.session_state["bg_future"] = asyncio.run_coroutine_threadsafe(
-            event_loop(symbol, interval),
-            loop,
-        )
-
-    # Arka plandan gelen uyarıları tüket (UI thread)
-    alerts = get_state()["alerts"]
-    while alerts:
-        st.toast(alerts.popleft(), icon="⚠️")
-
-    # ── Ana paneller ─────────────────────────────────────────────────────────────
-    col1, col2 = st.columns([2, 1])
-
-    with col1:
-        st.subheader("Price vs Predicted next-return (cum)")
-        state = get_state()
-        hist = list(state["hist"])
-        if len(hist) >= 1:  # tek barla bile çiz
-            ts = pd.to_datetime([h[0] for h in hist], unit="s", utc=True)
-            price = pd.Series([h[1] for h in hist], index=ts, name="close")
-            pred = pd.Series([h[2] for h in hist], index=ts, name="pred_logret")
-            df = pd.concat([price, pred], axis=1)
-            st.line_chart(df)
-        else:
-            st.info("Akış bekleniyor...")
-
-    with col2:
-        st.subheader("Streaming metrics")
-        engine = get_state()["engine"]
-        m = StreamMetrics.from_engine(engine)
-        st.metric("MAE", f"{m.mae:.6f}")
-        st.metric("RMSE", f"{m.rmse:.6f}")
-        st.metric("Hit-rate", f"{m.hit_rate:.2%}")
-        st.metric("Samples", f"{m.count}")
-
-    # Küçük auto-refresh
-    time.sleep(0.5)
-    st.rerun()
+st.caption("Price vs Predicted next-return (cum)")
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(RuntimeError):
-        asyncio.get_running_loop()
-    main()
+# ==========================
+# ---- CHART & METRICS  ----
+# ==========================
+chart_placeholder = st.empty()
+
+met1, met2, met3, met4 = st.columns([1, 1, 1, 1])
+with met1:
+    st.metric("MAE", f"{S.mae:.6f}")
+with met2:
+    st.metric("RMSE", f"{S.rmse:.6f}")
+with met3:
+    hit_rate = (S.hits / S.n * 100.0) if S.n > 0 else 0.0
+    st.metric("Hit-rate", f"{hit_rate:.2f}%")
+with met4:
+    st.metric("Samples", f"{S.n}")
+
+# Grafik
+if S.series:
+    df = pd.DataFrame(S.series, columns=["ts", "price", "pred"])
+    df = df.set_index("ts")
+
+    # predicted next-return (cum) gösterimi
+    df["pred_cum"] = df["pred"].cumsum()
+
+    # tek eksende iki seri
+    chart_placeholder.line_chart(df[["price", "pred_cum"]])
+else:
+    chart_placeholder.info("Akış için **Start**'a basın (simülasyon).")
+
+
+# ==========================================
+# ---- GELECEKTE GERÇEK WS'E DÖNMEK İÇİN ----
+# ==========================================
+# 1) ingestion/binance_ws.py içindeki sınıfını burada import et.
+# 2) start_engine içinde data_src == 'auto (WS)' iken gerçek motoru çalıştır.
+# 3) thread döngüsünde ws mesajlarını S.series'e (ts, price, pred) formatında ekle.
+# 4) metrikleri aynı şekilde güncelle.
